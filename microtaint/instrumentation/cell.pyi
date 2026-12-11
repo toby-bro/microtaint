@@ -12,10 +12,10 @@ class PCodeFallbackNeeded(Exception):
 _SPACE_IDS: dict[str, int]
 _OPCODE_ID: dict[str, int]
 
-def _predecode_ops(arch: Architecture, bytestring: bytes, base: int = 0x1000) -> tuple[list[tuple[int, ...]], bool]:
+def _predecode_ops(arch: Architecture, bytestring: bytes, base: int = 0x1000) -> DecodedOps:
     """
-    Convert translation ops to compact int tuples.
-    Returns (decoded_ops, has_fallback).
+    Translate bytestring into a DecodedOps C-struct buffer (cached by _get_decoded).
+    Returns a DecodedOps with has_fallback, n_ops and the struct array filled.
     """
 
 class DecodedOps:
