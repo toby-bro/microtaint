@@ -30,6 +30,9 @@ typedef struct {
     /* frame-recycle: arm/clear the per-evaluate cell frame cache. Called once per
      * top-level evaluate. On by default; disabled by MICROTAINT_RECYCLE_FRAMES=0. */
     void (*reset_frame_cache)(EvalC_API *self, int enable);
+    /* The evaluator type (PCodeCellEvaluatorC).  The functions above take only
+     * an instance of it: check before casting a simulator's evaluator. */
+    PyTypeObject *evaluator_type;
 } CellCAPI;
 
 #endif

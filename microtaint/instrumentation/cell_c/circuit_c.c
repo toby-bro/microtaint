@@ -30,6 +30,13 @@
 /* Global CAPI pointer — populated at module init via PyCapsule_Import. */
 static CellCAPI *g_cell_capi = NULL;
 
+/* Whether pcode is cell_c's evaluator.  A circuit keeps the cell handles of the
+ * simulator that compiled it, but a later evaluate may come from a simulator
+ * whose evaluator is the Cython kernel, or None under Unicorn. */
+static inline int is_cell_evaluator(PyObject *pcode) {
+    return g_cell_capi && pcode && PyObject_TypeCheck(pcode, g_cell_capi->evaluator_type);
+}
+
 /* Optional C-level guest-memory reader, installed for the duration of one
  * eval_mem_ptr_c call and then restored (so multiple wrappers in one process
  * stay independent).  Declared here because OP_PUSH_MEM_VALUE, far above the
@@ -1867,7 +1874,7 @@ static PyObject *eval_program(CompiledCircuit *cc,
              * one bounds check and one load rather than four Python API calls. */
             CellHandle_API *h = (cell_idx >= 0 && cell_idx < cc->n_cell_h)
                                 ? cc->cell_h[cell_idx] : NULL;
-            if (g_cell_capi && h) {
+            if (h && is_cell_evaluator(pcode_eval)) {
                 /* Stack input slots: stack[sp - n_inputs .. sp - 1] */
                 uint64_t inp_vals[16];
                 for (int i = 0; i < n_inputs && i < 16; i++) {
@@ -2093,10 +2100,11 @@ static PyObject *do_evaluate(CompiledCircuit *self,
 
     /* frame-recycle: arm the cell's per-evaluate frame cache so an instruction's result
      * and flags share one execution across the per-assignment eval_program calls
-     * below. Only when the C kernel is in use (a CellHandle capsule proves it);
-     * reset_frame_cache honors MICROTAINT_RECYCLE_FRAMES (on by default). */
+     * below. Only when the C kernel compiled the circuit (a CellHandle capsule proves
+     * it) and evaluates it now; reset_frame_cache honors MICROTAINT_RECYCLE_FRAMES
+     * (on by default). */
     if (g_cell_capi && g_cell_capi->reset_frame_cache
-            && pcode_eval && pcode_eval != Py_None
+            && is_cell_evaluator(pcode_eval)
             && self->cell_handles && PyList_Check(self->cell_handles)) {
         Py_ssize_t nh = PyList_GET_SIZE(self->cell_handles);
         for (Py_ssize_t hi = 0; hi < nh; hi++) {
@@ -2892,7 +2900,7 @@ static PyObject *CompiledCircuit_evaluate_c_mem(CompiledCircuit *self, PyObject 
      * and pool_idx/recycle_count reset per instruction (this restores the exact
      * reset cadence the memory path had when it ran through do_evaluate). */
     if (ok && g_cell_capi && g_cell_capi->reset_frame_cache
-            && pcode && pcode != Py_None
+            && is_cell_evaluator(pcode)
             && self->cell_handles && PyList_Check(self->cell_handles)) {
         Py_ssize_t nh = PyList_GET_SIZE(self->cell_handles);
         for (Py_ssize_t hi = 0; hi < nh; hi++) {
@@ -3005,7 +3013,7 @@ static int mem_ptr_core_i(CompiledCircuit *self, uint64_t *g_t, uint64_t *g_v,
     }
 
     /* arm frame-recycle identically to evaluate_c_mem / do_evaluate */
-    if (g_cell_capi && g_cell_capi->reset_frame_cache && pcode && pcode != Py_None
+    if (g_cell_capi && g_cell_capi->reset_frame_cache && is_cell_evaluator(pcode)
             && self->cell_handles && PyList_Check(self->cell_handles)) {
         Py_ssize_t nh = PyList_GET_SIZE(self->cell_handles);
         for (Py_ssize_t hi = 0; hi < nh; hi++) {
