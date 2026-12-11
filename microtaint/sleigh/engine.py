@@ -1299,7 +1299,7 @@ _KERNEL_INEXACT_OPS: frozenset[str] = frozenset({
 })
 
 
-def _kernel_runs_exactly(arch: Architecture, step: bytes) -> bool:
+def _kernel_runs_exactly(arch: Architecture, step: bytes) -> bool:  # noqa: C901
     """True iff the native p-code kernel computes this instruction's values exactly.
 
     `has_fallback` alone does not say so: predecode clears it once the branches
@@ -1321,7 +1321,7 @@ def _kernel_runs_exactly(arch: Architecture, step: bytes) -> bool:
         if decoded.has_fallback or decoded.has_loop:
             return False
         ops = get_context(arch).translate(step, _TRANSLATE_BASE).ops
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
     big_endian = str(arch).upper().endswith('BE')
     word = 4 if '32' in str(arch) else 8
@@ -1360,7 +1360,7 @@ def _reads_own_address(arch: Architecture, step: bytes) -> bool:
 
     if len(a) != len(b):
         return True
-    for x, y in zip(a, b):
+    for x, y in zip(a, b, strict=True):
         name = x.opcode.name
         if name != y.opcode.name:
             return True
@@ -1369,12 +1369,14 @@ def _reads_own_address(arch: Architecture, step: bytes) -> bool:
         skip = 1 if name in ('BRANCH', 'CBRANCH') else 0
         if [_key(vn) for vn in x.inputs[skip:]] != [_key(vn) for vn in y.inputs[skip:]]:
             return True
-        if (x.output is None) != (y.output is None) or (x.output is not None and _key(x.output) != _key(y.output)):
+        if (x.output is None) != (y.output is None) or (
+            x.output is not None and y.output is not None and _key(x.output) != _key(y.output)
+        ):
             return True
     return False
 
 
-def _chase_splits_cleanly(
+def _chase_splits_cleanly(  # noqa: C901
     arch: Architecture,
     bytestring: bytes,
     ops: list[PcodeOp],
