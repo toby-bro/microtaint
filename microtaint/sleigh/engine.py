@@ -2795,6 +2795,79 @@ def _select_weld(  # noqa: C901
     return BinaryExpr(Op.OR, BinaryExpr(Op.OR, d_a, d_b), val_diff)
 
 
+def _load_reach_taint(
+    slice_ops: list[PcodeOp],
+    load_ops: list[PcodeOp],
+    mem_taint: Expr,
+    single_mem_dep: bool,
+    out_bit_start: int,
+    out_bit_end: int,
+) -> Expr | None:
+    """
+    Taint a load-like output needs on top of the memory taint, when its data slice
+    does more than leave the loaded bits in place.
+
+    The memory taint is in source coordinates: bit i of the loaded bytes.  ORing it
+    into the output is the whole answer only while loaded bit i stays output bit i
+    (COPY, INT_ZEXT, a truncation).  Two shapes break that:
+
+      * a widening INT_SEXT (RISC-V ``lb``/``lh``/``lw``, x86 ``movsx r, m``) copies
+        the top loaded bit into every fill bit, so the taint of that one bit must
+        reach all of them: the load twin of the INT_SEXT floor of the transport path;
+      * a shift, a PIECE or a SUBPIECE off the low end (x86 ``rorx r, m, imm8``) puts
+        loaded bits at other positions.
+
+    Returns None when the loaded bits stay in place.
+    """
+    last_out = slice_ops[-1].output if slice_ops else None
+    if last_out is None:
+        return None
+    data_ops = slice_backward(slice_ops, last_out, follow_load_ptr=False)
+    sexts = [
+        op
+        for op in data_ops
+        if op.opcode.name == 'INT_SEXT' and op.output is not None and op.inputs[0].size < op.output.size
+    ]
+    shifted = any(o.opcode.name in ('PIECE', 'INT_LEFT', 'INT_RIGHT', 'INT_SRIGHT') for o in data_ops)
+    subpieces = [o for o in data_ops if o.opcode.name == 'SUBPIECE']
+    # Sound for any routing of the loaded bits: every output bit may come from any of them.
+    whole = AvalancheExpr(mem_taint, out_bit_end - out_bit_start + 1)
+
+    if not sexts:
+        # A SUBPIECE off the low end moves bits down.  Loads wider than 8 bytes are
+        # left alone: extract_dependencies narrows their memory window to the bytes
+        # that feed this target, so their SUBPIECE is a lane selection.
+        ld_bytes = max((o.output.size for o in load_ops if o.output is not None), default=0)
+        cut_high = ld_bytes <= 8 and any(
+            o.inputs[1].space.name != 'const' or o.inputs[1].offset != 0 for o in subpieces
+        )
+        return whole if shifted or cut_high else None
+
+    # Exact form: a single sign extension applied to the loaded value itself, which
+    # nothing else moves.  mem_taint is in source coordinates, so the sign bit sits
+    # at `inner - 1` and the fill is placed in the coordinates of this slice.
+    loaded = {(o.output.space.name, o.output.offset, o.output.size) for o in load_ops if o.output is not None}
+    src = sexts[0].inputs[0]
+    if (
+        single_mem_dep
+        and len(sexts) == 1
+        and not shifted
+        and not subpieces
+        and sexts[0].output is not None
+        and (src.space.name, src.offset, src.size) in loaded
+    ):
+        inner = src.size * 8
+        fill_lo = max(inner, out_bit_start) - out_bit_start
+        fill_hi = min(sexts[0].output.size * 8 - 1, out_bit_end) - out_bit_start
+        if fill_hi < fill_lo:
+            return None
+        sign = BinaryExpr(Op.AND, mem_taint, Constant(1 << (inner - 1), 8))
+        return BinaryExpr(Op.LEFT, AvalancheExpr(sign, fill_hi - fill_lo + 1), Constant(fill_lo, 8))
+
+    # Any other shape moves loaded bits in a way this shortcut does not track.
+    return whole
+
+
 def generate_taint_assignments(  # noqa: C901
     arch: Architecture,
     bytestring: bytes,
@@ -3308,6 +3381,12 @@ def generate_taint_assignments(  # noqa: C901
             mem_taint = mem_taint_exprs[0]
             for t in mem_taint_exprs[1:]:
                 mem_taint = BinaryExpr(Op.OR, mem_taint, t)
+            # The memory taint alone is right only while the loaded bits stay in place.
+            reach = _load_reach_taint(
+                slice_ops, load_ops, mem_taint, len(mem_taint_exprs) == 1, out_bit_start, out_bit_end,
+            )
+            if reach is not None:
+                mem_taint = BinaryExpr(Op.OR, mem_taint, reach)
 
         # Avalanche only on non-stack pointer taint (addr_deps, excluding RSP/ESP/SP).
         if non_stack_addr_taint_exprs:
@@ -5527,6 +5606,20 @@ def extract_dependencies(  # noqa: C901
         (i for i, op in enumerate(all_ops) if op.opcode.name == 'LOAD' and op.inputs[1].space.name != 'const'),
         len(all_ops),
     )
+    # Both changes below apply only where nothing stores or branches (the two conditions
+    # of the load-like shortcut).  A sequence that stores can read its own STORE back
+    # (`stp x1, x2, [sp, #-16]!; ldp x0, x3, [sp], #16`), and that word is no input.
+    _loads_only = not any(o.opcode.name == 'STORE' or o.opcode.name in CONTROL_FLOW_OPCODES for o in all_ops)
+    # A LOAD reads its pointer where IT fires, not where the first LOAD does.  AArch64
+    # `ldp x0, x1, [x2]` derives the second address after the first LOAD (`u2 = u1 + 8`),
+    # so resolving it at the first LOAD's index found no definition, dropped the second
+    # word's memory dependency, and left x1 with the taint of x0's word.
+    _load_index: dict[int, int] = (
+        {id(op): i for i, op in enumerate(all_ops) if op.opcode.name == 'LOAD'} if _loads_only else {}
+    )
+    # Another target's LOAD is not this target's input.  Scoped only where the slice
+    # is known to be the whole story: it has a LOAD of its own.
+    _scope_loads_to_slice = _loads_only and any(o.opcode.name == 'LOAD' for o in _slice_ops)
 
     for _op_idx, op in enumerate(all_ops):
         if op.opcode.name in ('RETURN', 'IMARK'):
@@ -5534,10 +5627,10 @@ def extract_dependencies(  # noqa: C901
             # bytes (a ram-space varnode at the PC) — not a data dependency.
             continue
 
-        if op.opcode.name == 'LOAD':
+        if op.opcode.name == 'LOAD' and not (_scope_loads_to_slice and id(op) not in _slice_ids):
             ptr_vn = op.inputs[1]
             mapped_addr, const_offset, addr_index = resolve_ptr_with_offset(
-                ptr_vn, all_ops, mapper, stop_op_index=load_op_index)
+                ptr_vn, all_ops, mapper, stop_op_index=_load_index.get(id(op), load_op_index))
             _load_size = op.output.size if op.output else 8
             _load_off = 0
             _skip_load = False
@@ -5730,7 +5823,7 @@ def extract_dependencies(  # noqa: C901
     for op in _slice_ops:
         if op.opcode.name == 'LOAD' and op.output is not None:
             base, off, _ix = resolve_ptr_with_offset(
-                op.inputs[1], all_ops, mapper, stop_op_index=load_op_index)
+                op.inputs[1], all_ops, mapper, stop_op_index=_load_index.get(id(op), load_op_index))
             if base is not None:
                 key = _addr_identity(base, off, _ix)
                 load_pol[key] = min(load_pol.get(key, 1), polarities.get(get_varnode_id(op.output), 1))
