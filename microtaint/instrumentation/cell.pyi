@@ -1,4 +1,5 @@
 import functools
+from typing import Callable
 
 from microtaint.emulator.wrapper import RegReadDescriptor
 from microtaint.instrumentation.ast import CellLike
@@ -11,10 +12,10 @@ class PCodeFallbackNeeded(Exception):
 _SPACE_IDS: dict[str, int]
 _OPCODE_ID: dict[str, int]
 
-def _predecode_ops(arch: Architecture, bytestring: bytes) -> tuple[list[tuple[int, ...]], bool]:
+def _predecode_ops(arch: Architecture, bytestring: bytes, base: int = 0x1000) -> DecodedOps:
     """
-    Convert translation ops to compact int tuples.
-    Returns (decoded_ops, has_fallback).
+    Translate bytestring into a DecodedOps C-struct buffer (cached by _get_decoded).
+    Returns a DecodedOps with has_fallback, n_ops and the struct array filled.
     """
 
 class DecodedOps:
@@ -46,7 +47,7 @@ class DecodedOps:
     def get_buf_bytes(self) -> bytes: ...
 
 @functools.lru_cache(maxsize=16384)
-def _get_decoded(arch: Architecture, bytestring: bytes) -> DecodedOps:
+def _get_decoded(arch: Architecture, bytestring: bytes, base: int = 0x1000) -> DecodedOps:
     """
     Cached version of _predecode_ops.
 
@@ -73,9 +74,13 @@ class PCodeCellEvaluator:
         each output's slice off the cached frame."""
 
     def evaluate_concrete_all(self, instruction: str, flat_inputs: dict[str, int],
-                              out_specs: list[tuple[str, int]]) -> dict[str, int]:
+                              out_specs: list[tuple[str, int]],
+                              mem_fill: Callable[[int, int], int | None] | None = None,
+                              base: int | None = None) -> dict[str, int]:
         """Execute `instruction` once, then read every requested output off
-        that single frame.  `out_specs` is [(name, bits)]."""
+        that single frame.  `out_specs` is [(name, bits)].  `base` is the
+        instruction's address; `mem_fill(addr, size)` supplies memory the
+        inputs do not hold."""
 
     # Publicly accessible C-typed fields
     native_calls: int

@@ -1500,6 +1500,40 @@ def _run_concrete_step(sub, dict values, sim):
     return new_values
 
 
+def _run_load_step(sub, dict values, sim, mem_reader, pc):
+    """Run one step of a sequence that loads through a pointer it loaded.
+
+    The native p-code kernel runs the instruction at its own address `pc`, so a
+    PC-relative operand resolves as in the program.  Its loads read the
+    caller's memory: `mem_reader` where the caller gave one, as the rules do,
+    otherwise the `MEM_<addr>_<size>` words of `values`, and 0 elsewhere.  The
+    kernel holds SLEIGH's register file, so every name the next step reads
+    (flags, sub-registers, vector lanes) keeps the value the program gives it.
+
+    Returns a NEW dict.  The engine chains such a sequence only when the kernel
+    runs every step before the last exactly (`engine._kernel_runs_exactly`);
+    should a step still fail, the values stay as they were, as in
+    `_run_concrete_step`.
+    """
+    regs = {}
+    for reg_obj in sub.state_format:
+        name = reg_obj.name
+        if name in values:
+            regs[name] = values[name]
+    if mem_reader is None:
+        for name, value in values.items():
+            if name.startswith('MEM_0x'):
+                regs[name] = value
+    out_specs = [(reg_obj.name, reg_obj.bits) for reg_obj in sub.state_format]
+    try:
+        out = sim._native_be().evaluate_concrete_all(sub.instruction, regs, out_specs, mem_reader, pc)
+    except Exception:
+        return values
+    new_values = dict(values)
+    new_values.update(out)
+    return new_values
+
+
 cdef class ChainedCircuit:
     """A sequence of LogicCircuits evaluated one-by-one, threading the output
     taint AND the concrete state of each step into the next.
@@ -1526,12 +1560,18 @@ cdef class ChainedCircuit:
     cdef public object architecture
     cdef public str instruction
     cdef public list state_format
+    # Whether each step runs at its own address with its loads reading the
+    # caller's memory (see _run_load_step).  Set for a sequence that loads
+    # through a pointer it loaded.
+    cdef public bint load_words
 
-    def __init__(self, list sub_circuits, object architecture, str instruction, list state_format):
+    def __init__(self, list sub_circuits, object architecture, str instruction, list state_format,
+                 bint load_words=False):
         self.sub_circuits = sub_circuits
         self.architecture = architecture
         self.instruction = instruction
         self.state_format = state_format
+        self.load_words = load_words
 
     def __repr__(self):
         return (f'ChainedCircuit(instr={self.instruction}, '
@@ -1558,8 +1598,25 @@ cdef class ChainedCircuit:
         cdef EvalContext step_ectx
         cdef LogicCircuit sub
         cdef object sim = context.simulator
+        cdef Py_ssize_t i, last = len(self.sub_circuits) - 1
+        cdef object pc_name = None
+        cdef object pc = None
 
-        for sub in self.sub_circuits:
+        if self.load_words:
+            # Each step was lifted alone at the translation base, so its rule
+            # reads a PC-relative operand as the PC plus the step's own
+            # displacement: the PC must hold the step's address.  The concrete
+            # run decodes the step there too.
+            for reg in self.state_format:
+                if reg.name.upper() in ('RIP', 'EIP', 'PC'):
+                    pc_name = reg.name
+                    break
+            pc = values.get(pc_name, 0) if pc_name is not None else 0x1000
+
+        for i in range(last + 1):
+            sub = self.sub_circuits[i]
+            if pc_name is not None:
+                values[pc_name] = pc
             # Build a new context with the running taint AND running concrete
             # state.  Updating concrete values between steps is essential for
             # soundness: value-dependent taint formulas (notably AND/OR with
@@ -1584,11 +1641,15 @@ cdef class ChainedCircuit:
             # Skipping is safe (correct but possibly imprecise) only if the
             # next step does not read any register written by this step;
             # since we cannot know that statically without re-analysing every
-            # sub-circuit, we always run the concrete update.  The cost is
-            # one Unicorn execution per chain step; for chains of 2–6 instrs
-            # this is negligible compared to the differential evaluation.
-            if sim is not None and sub.instruction:
-                values = _run_concrete_step(sub, values, sim)
+            # sub-circuit, we run the concrete update after every step but the
+            # last, whose values nothing reads.
+            if sim is not None and sub.instruction and i < last:
+                if self.load_words:
+                    values = _run_load_step(sub, values, sim, context.mem_reader, pc)
+                else:
+                    values = _run_concrete_step(sub, values, sim)
+            if pc is not None:
+                pc += len(sub.instruction) // 2
 
         # Filter to the registers in the caller's state_format.
         # Sub-circuits may have been built with an augmented format that includes
