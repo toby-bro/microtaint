@@ -9,7 +9,7 @@ crashed or wrote past the object.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -17,6 +17,11 @@ from microtaint.instrumentation.ast import EvalContext, LogicCircuit
 from microtaint.simulator import CellSimulator
 from microtaint.sleigh.engine import generate_static_rule
 from microtaint.types import Architecture, ImplicitTaintPolicy, Register
+
+if TYPE_CHECKING:
+    from microtaint.instrumentation.ast import CellLike
+    from microtaint.instrumentation.cell import PCodeCellEvaluator
+    from microtaint.instrumentation.cell_c.cell_c import PCodeCellEvaluatorC
 
 RV = Architecture.RISCV64
 ADD = bytes.fromhex('b3027300')  # add t0, t1, t2
@@ -28,13 +33,13 @@ TAINT = {'T1': 0xFFFF0000FFFF0000}
 class _Recorder:
     """Another simulator's evaluator: counts the cells it is asked for, then runs the C kernel."""
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: PCodeCellEvaluator | PCodeCellEvaluatorC) -> None:
         self.inner = inner
         self.calls = 0
 
-    def evaluate_concrete(self, cell: Any, flat_inputs: dict[str, int]) -> int:
+    def evaluate_concrete(self, cell: CellLike, flat_inputs: dict[str, int]) -> int:
         self.calls += 1
-        return int(self.inner.evaluate_concrete(cell, flat_inputs))
+        return self.inner.evaluate_concrete(cell, flat_inputs)
 
 
 def _evaluate(circuit: LogicCircuit, sim: CellSimulator) -> dict[str, int]:
@@ -62,6 +67,7 @@ def test_unicorn_runs_a_circuit_the_c_kernel_compiled(add_circuit: LogicCircuit)
 def test_another_evaluator_gets_the_cells(add_circuit: LogicCircuit) -> None:
     expected = _evaluate(add_circuit, CellSimulator(RV, use_unicorn=False))
     other = CellSimulator(RV, use_unicorn=False)
+    assert other._pcode is not None
     recorder = _Recorder(other._pcode)
     other._pcode = recorder  # type: ignore[assignment]
     assert _evaluate(add_circuit, other) == expected
