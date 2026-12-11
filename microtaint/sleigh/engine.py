@@ -1250,6 +1250,185 @@ def _sequence_needs_monolithic(
     return False
 
 
+def _loads_through_loaded_pointer(ops: list[PcodeOp]) -> bool:
+    """True iff some LOAD's address is computed from a value the sequence read from memory.
+
+    `ldr x0, [x1]; ldr x2, [x0]` reads x2 from the word x0 POINTS TO, which only
+    exists once the first load has run.  The monolithic rule resolves every
+    address against the sequence's input registers, so it reads the second word
+    at the input x0, or at x1, and never at the pointer it loaded.
+
+    Forward def-use over register and unique bytes.  A byte is loaded once it is
+    written by a LOAD, by a read of ram space (an x86 RIP-relative or absolute
+    operand) or by an op that reads a loaded byte.  A later write leaves it
+    loaded, as a conditional move may keep the pointer: a false positive only
+    costs a chained evaluation.
+    """
+    loaded: set[tuple[str, int]] = set()
+
+    def _reads_loaded(vn: Varnode) -> bool:
+        return vn.space.name in ('register', 'unique') and any(
+            (vn.space.name, b) in loaded for b in range(vn.offset, vn.offset + vn.size))
+
+    for op in ops:
+        if op.opcode.name == 'LOAD' and len(op.inputs) > 1 and _reads_loaded(op.inputs[1]):
+            return True
+        out = op.output
+        if out is None or out.space.name not in ('register', 'unique'):
+            continue
+        if op.opcode.name == 'LOAD' or any(vn.space.name == 'ram' or _reads_loaded(vn) for vn in op.inputs):
+            loaded.update((out.space.name, b) for b in range(out.offset, out.offset + out.size))
+    return False
+
+
+# Ops the native kernel computes on varnodes wider than 8 bytes (cell.pyx's
+# _WIDE_HANDLED_OPS without its divisions); it truncates any other op on them.
+_KERNEL_WIDE_OPS: frozenset[str] = frozenset({
+    'INT_SEXT', 'INT_ZEXT', 'SUBPIECE', 'INT_LEFT', 'INT_OR', 'INT_AND', 'INT_XOR',
+    'INT_MULT', 'COPY', 'INT_EQUAL', 'INT_NOTEQUAL', 'INT_LESS', 'INT_SLESS',
+    'INT_LESSEQUAL', 'INT_SLESSEQUAL',
+})
+
+# Ops whose kernel value can differ from the program's: the kernel raises on a
+# float op and skips the reserved ones, and its division returns 0 for a zero
+# divisor (RISC-V defines all ones) and drops the high half of x86's 128-bit
+# dividend.
+_KERNEL_INEXACT_OPS: frozenset[str] = frozenset({
+    'INT_DIV', 'INT_SDIV', 'INT_REM', 'INT_SREM', 'TRUNC', 'CEIL', 'FLOOR', 'ROUND',
+    'UNIMPLEMENTED', 'SEGMENT', 'CPOOLREF', 'NEW', 'INSERT', 'EXTRACT',
+})
+
+
+def _kernel_runs_exactly(arch: Architecture, step: bytes) -> bool:
+    """True iff the native p-code kernel computes this instruction's values exactly.
+
+    `has_fallback` alone does not say so: predecode clears it once the branches
+    check out, and the kernel then raises at run time on a float op or a
+    CALLOTHER with an output, and on a REP loop past its iteration budget.  So the
+    step must also avoid those, `_KERNEL_INEXACT_OPS`, and varnodes the kernel
+    mishandles: a register wider than 8 bytes (`SUBPIECE XMM0, 0` reads 0), a
+    wider unique under any other op than `_KERNEL_WIDE_OPS`, and, on a big-endian
+    target, a register wider than a word (SPARC's `ldd` loads the pair `o2_3`,
+    and the kernel then hands both registers the second word).  Finally no
+    two unique varnodes may overlap at different offsets: the kernel gives each
+    unique offset its own slot, so a window of a wider unique reads an unwritten
+    one (see `simulator._native_be_safe`).
+    """
+    from microtaint.instrumentation.cell import _OPCODE_ID, _get_decoded  # noqa: PLC0415
+
+    try:
+        decoded = _get_decoded(arch, step)
+        if decoded.has_fallback or decoded.has_loop:
+            return False
+        ops = get_context(arch).translate(step, _TRANSLATE_BASE).ops
+    except Exception:  # noqa: BLE001
+        return False
+    big_endian = str(arch).upper().endswith('BE')
+    word = 4 if '32' in str(arch) else 8
+    spans = []
+    for op in ops:
+        name = op.opcode.name
+        if name == 'IMARK':  # its varnode spans the instruction's bytes, not a value
+            continue
+        if name not in _OPCODE_ID or name in _KERNEL_INEXACT_OPS:
+            return False
+        if name == 'CALLOTHER' and op.output is not None:
+            return False
+        for vn in (*op.inputs, *([op.output] if op.output is not None else [])):
+            if vn.size > 8 and (vn.space.name == 'register' or name not in _KERNEL_WIDE_OPS):
+                return False
+            if big_endian and vn.space.name == 'register' and vn.size > word:
+                return False
+            if vn.space.name == 'unique':
+                spans.append((vn.offset, vn.offset + vn.size))
+    return not any(a0 != b0 and a0 < b1 and b0 < a1
+                   for i, (a0, a1) in enumerate(spans) for b0, b1 in spans[i + 1:])
+
+
+def _reads_own_address(arch: Architecture, step: bytes) -> bool:
+    """True iff the instruction's p-code depends on the address it sits at.
+
+    Translates it at two bases and compares every constant and ram varnode, IMARK
+    and branch targets aside: a PC-relative operand or address shifts.
+    """
+    sctx = get_context(arch)
+    a = sctx.translate(step, _TRANSLATE_BASE).ops
+    b = sctx.translate(step, _TRANSLATE_BASE + 0x40000).ops
+
+    def _key(vn: Varnode) -> tuple[str, int, int]:
+        return (vn.space.name, 0 if vn.space.name == 'unique' else vn.offset, vn.size)
+
+    if len(a) != len(b):
+        return True
+    for x, y in zip(a, b):
+        name = x.opcode.name
+        if name != y.opcode.name:
+            return True
+        if name == 'IMARK':
+            continue
+        skip = 1 if name in ('BRANCH', 'CBRANCH') else 0
+        if [_key(vn) for vn in x.inputs[skip:]] != [_key(vn) for vn in y.inputs[skip:]]:
+            return True
+        if (x.output is None) != (y.output is None) or (x.output is not None and _key(x.output) != _key(y.output)):
+            return True
+    return False
+
+
+def _chase_splits_cleanly(
+    arch: Architecture,
+    bytestring: bytes,
+    ops: list[PcodeOp],
+    imarks: list[tuple[int, int]],
+    state_format: list[Register],
+) -> bool:
+    """True iff a ChainedCircuit evaluates every step of this load sequence exactly.
+
+    Its steps run in the native kernel at their own addresses, with their loads
+    reading the caller's memory (`ast._run_load_step`).  That needs:
+
+      - one instruction per IMARK: a delay slot shares its branch's IMARK, and
+        the per-instruction split cannot lift the branch alone;
+      - nothing that writes memory, as the chain does not thread memory taint:
+        no STORE and no ram-space output (an x86 store to a constant address);
+      - no call, return or indirect branch, and no branch out of its own
+        instruction: the chain runs every step, and a skipped one would replace
+        taint the program keeps.  A CMOV skip to its own end stays inside the
+        instruction (a REP loop back to its start does too, but its count has no
+        bound, so `_kernel_runs_exactly` turns it away before the last step);
+      - every step but the last run exactly by the kernel (`_kernel_runs_exactly`):
+        the chain never runs the last one, whose values nothing reads;
+      - a PC register in the state format if a step reads its own address, as
+        each step's rule takes that address from the PC.
+    """
+    if any(op.opcode.name == 'IMARK' and len(op.inputs) != 1 for op in ops):
+        return False
+    bounds = {off: (off, off + length) for off, length in imarks}
+    cur = (0, 0)
+    for op in ops:
+        name = op.opcode.name
+        if name == 'IMARK':
+            cur = bounds[op.inputs[0].offset - _TRANSLATE_BASE]
+            continue
+        if name in ('STORE', 'CALL', 'CALLIND', 'RETURN', 'BRANCHIND'):
+            return False
+        if op.output is not None and op.output.space.name == 'ram':
+            return False
+        if name in ('BRANCH', 'CBRANCH'):
+            dest = op.inputs[0]
+            if dest.space.name == 'const':
+                continue
+            if dest.space.name != 'ram' or dest.offset - _TRANSLATE_BASE not in cur:
+                return False
+    has_pc = any(reg.name.upper() in _PC_REG_NAMES for reg in state_format)
+    for k, (off, length) in enumerate(imarks):
+        step = bytestring[off:off + length]
+        if k < len(imarks) - 1 and not _kernel_runs_exactly(arch, step):
+            return False
+        if not has_pc and _reads_own_address(arch, step):
+            return False
+    return True
+
+
 # P-code opcodes whose output is a 1-bit boolean (0/1) even though Sleigh stores
 # it in a 1-byte register.  A condition flag (x86 CF/OF, ARM64 C, PPC xer_ca,
 # SPARC i_cf, ...) is exactly a register written only by such ops -- detected
@@ -1445,6 +1624,10 @@ def generate_static_rule(
     #
     #   2. STORE/LOAD present: shadow memory is not threaded between steps,
     #      so memory-taint would be silently lost (push/pop, load-then-store).
+    #      A sequence that loads through a pointer it loaded is chained all the
+    #      same, as the monolithic rule has no way to name the address that pointer
+    #      holds: each step then reads the caller's memory, and the sequence must
+    #      pass `_chase_splits_cleanly` (it writes no memory, among other things).
     sctx = get_context(arch)
     translation = sctx.translate(bytestring, 0x1000)
     imarks = [(op.inputs[0].offset - 0x1000, op.inputs[0].size) for op in translation.ops if op.opcode.name == 'IMARK']
@@ -1453,10 +1636,14 @@ def generate_static_rule(
 
     _next_instr_addr = 0x1000 + len(bytestring)
     _instr_offsets = frozenset(off for off, _ in imarks)
-    if _sequence_needs_monolithic(translation.ops, _instr_offsets, _next_instr_addr):
+    _chase = _loads_through_loaded_pointer(translation.ops) and _chase_splits_cleanly(
+        arch, bytestring, translation.ops, imarks, state_format)
+    if not _chase and _sequence_needs_monolithic(translation.ops, _instr_offsets, _next_instr_addr):
         return circuit  # monolithic circuit preserves cross-instruction deps
 
-    if _all_intermediates_constant(translation.ops):
+    # A loaded pointer is never a constant, whatever the folder makes of a
+    # register that also receives one (`pop rax`, `adrp x0, ...; ldr x0, [x0]`).
+    if not _chase and _all_intermediates_constant(translation.ops):
         # No intermediate carries taint (all are materialised constants), so there is
         # nothing to thread: the monolithic circuit is sound and folds the constant
         # away (e.g. MIPS `and $r,$s,-1` 67us/4-cell chain -> ~4us/1-cell monolithic).
@@ -1489,6 +1676,7 @@ def generate_static_rule(
         architecture=arch,
         instruction=bytestring.hex(),
         state_format=state_format,
+        load_words=_chase,
     )
 
 

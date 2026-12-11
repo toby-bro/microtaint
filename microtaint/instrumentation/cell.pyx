@@ -313,22 +313,26 @@ cdef frozenset _WIDE_HANDLED_OPS = frozenset({
 })
 
 
-def _predecode_ops(arch, bytestring):
+def _predecode_ops(arch, bytestring, base=0x1000):
     """
     Translate bytestring into a DecodedOps C-struct buffer (cached by _get_decoded).
     Returns a DecodedOps instance with has_fallback, n_ops, and the struct array filled.
     All fields are C-typed — no Python tuples in the execution hot loop.
+
+    `base` is the address the bytes sit at.  It matters only to an instruction
+    that reads its own address (x86 RIP-relative operands, AArch64 adr/adrp and
+    literal loads, RISC-V auipc).
     """
     sctx         = get_context(arch)
-    translation = sctx.translate(bytestring, 0x1000)
+    translation = sctx.translate(bytestring, base)
     ops         = translation.ops
     cdef DecodedOps result = DecodedOps()
     result.n_ops = 0
     result.has_fallback = False
-    # Translation always uses base 0x1000; next x86 instruction is right after the bytes.
+    # The next x86 instruction is right after the bytes.
     # CMOVxx CBRANCH targets exactly this address; a JL/JE targets a different address.
-    result.next_instr_addr = <uint64_t>(0x1000 + len(bytestring))
-    result.imark_addr = <uint64_t>0x1000
+    result.next_instr_addr = <uint64_t>(base + len(bytestring))
+    result.imark_addr = <uint64_t>base
     result.has_loop = False
     result.imark_to_pc = {}
     result.input_reg_offsets = set()
@@ -523,9 +527,9 @@ def _predecode_ops(arch, bytestring):
 
 
 @functools.lru_cache(maxsize=16384)
-def _get_decoded(arch, bytestring):
+def _get_decoded(arch, bytestring, base=0x1000):
     # Returns a DecodedOps object (C struct array, has_fallback, input_reg_offsets)
-    return _predecode_ops(arch, bytestring)
+    return _predecode_ops(arch, bytestring, base)
 
 
 # ---------------------------------------------------------------------------
@@ -570,6 +574,9 @@ cdef class _PCodeFrame:
     # byte packing is LE-biased).  Set by PCodeCellEvaluator.__init__ from the arch;
     # False leaves every byte-math path byte-identical to the little-endian original.
     cdef bint _is_big_endian
+    # None, or `(addr, size) -> word` that a memory read calls for bytes the frame
+    # does not hold (see _fill_mem).  Set only around one execution.
+    cdef public object mem_fill
 
     def __init__(self):
         cdef int i
@@ -584,6 +591,7 @@ cdef class _PCodeFrame:
         self.mem       = {}
         self._arch     = None
         self._is_big_endian = 0
+        self.mem_fill  = None
 
     cdef inline void _write_reg(self, long off, int sz, uint64_t val) noexcept:
         cdef uint64_t masked = _mask64(val, sz)
@@ -829,10 +837,36 @@ cdef class _PCodeFrame:
             shift = (size - 1 - i) * 8 if self._is_big_endian else i * 8
             self.mem[addr + i] = (val >> shift) & 0xFF
 
+    cdef void _fill_mem(self, uint64_t addr, int size) noexcept:
+        """Fetch from `mem_fill` the bytes of [addr, addr + size) the frame lacks.
+
+        `mem_fill(addr, size)` returns the word there in target byte order, the
+        way a MEM_<addr>_<size> input holds it, or None for 0.  The bytes are
+        stored, so a second read of them does not call it again.
+        """
+        cdef int i, shift
+        cdef object word
+        for i in range(size):
+            if (addr + i) not in self.mem:
+                break
+        else:
+            return
+        try:
+            word = self.mem_fill(addr, size)
+            word = 0 if word is None else int(word)
+        except Exception:
+            word = 0
+        for i in range(size):
+            if (addr + i) not in self.mem:
+                shift = (size - 1 - i) * 8 if self._is_big_endian else i * 8
+                self.mem[addr + i] = (word >> shift) & 0xFF
+
     cdef inline uint64_t _read_mem(self, uint64_t addr, int size) noexcept:
         cdef uint64_t result = 0
         cdef int i, shift
         cdef object b
+        if self.mem_fill is not None:
+            self._fill_mem(addr, size)
         for i in range(size):
             b = self.mem.get(addr + i)
             if b is not None:
@@ -846,6 +880,8 @@ cdef class _PCodeFrame:
         cdef object result = 0
         cdef object b
         cdef int i, shift
+        if self.mem_fill is not None:
+            self._fill_mem(addr, size)
         for i in range(size):
             b = self.mem.get(addr + i)
             if b is not None:
@@ -2141,7 +2177,8 @@ cdef class PCodeCellEvaluator:
                                           cell.out_bit_end - cell.out_bit_start + 1)
         return self._read_output(frame, cell.out_reg, cell.out_bit_start, cell.out_bit_end)
 
-    def evaluate_concrete_all(self, str instruction, dict flat_inputs, list out_specs):
+    def evaluate_concrete_all(self, str instruction, dict flat_inputs, list out_specs,
+                              object mem_fill=None, object base=None):
         """Execute `instruction` ONCE with flat_inputs, then read every requested
         output register off that single frame.  `out_specs` is a list of
         (name, bits).  Returns {name: post_value}.
@@ -2150,13 +2187,23 @@ cdef class PCodeCellEvaluator:
         frame execution is deterministic and _read_output is a pure read, so N
         reads off one execution equal N separate executions.  Used to thread
         big-endian concrete state without O(#regs) re-executions.
+
+        `base` is the instruction's address (default 0x1000).  `mem_fill`, if
+        given, supplies memory the inputs do not hold (`_PCodeFrame._fill_mem`).
         """
         cdef _PCodeFrame frame = self._frame_a
-        decoded = _get_decoded(self.arch, bytes.fromhex(instruction))
+        if base is None:
+            decoded = _get_decoded(self.arch, bytes.fromhex(instruction))
+        else:
+            decoded = _get_decoded(self.arch, bytes.fromhex(instruction), base)
         if decoded.has_fallback:
             raise PCodeFallbackNeeded('instruction requires Unicorn')
         self._load(frame, flat_inputs)
-        _execute_decoded(frame, decoded)
+        frame.mem_fill = mem_fill
+        try:
+            _execute_decoded(frame, decoded)
+        finally:
+            frame.mem_fill = None
         self.native_calls += 1
         cdef dict out = {}
         cdef str name

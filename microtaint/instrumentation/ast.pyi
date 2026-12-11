@@ -346,6 +346,7 @@ class ChainedCircuit(LogicCircuit):
     architecture: Architecture
     instruction: str
     state_format: list[Register]
+    load_words: bool  # each step's loads read the caller's memory
     assignments: list[TaintAssignment]  # flattened view across all sub-circuits
 
     def __init__(
@@ -354,6 +355,7 @@ class ChainedCircuit(LogicCircuit):
         architecture: Architecture,
         instruction: str,
         state_format: list[Register],
+        load_words: bool = False,
     ) -> None: ...
     # Declared here and not merely inherited: ChainedCircuit is a SEPARATE cdef
     # class at runtime, not a LogicCircuit subclass, so it inherits nothing. The
