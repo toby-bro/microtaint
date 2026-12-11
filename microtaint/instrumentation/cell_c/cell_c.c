@@ -1176,6 +1176,7 @@ typedef struct {
     /* frame-recycle: arm/clear the per-evaluate frame cache. Called once per top-level
      * evaluate by circuit_c. On by default; disabled by MICROTAINT_RECYCLE_FRAMES=0. */
     void (*reset_frame_cache)(EvalC *self, int enable);
+    PyTypeObject *evaluator_type;
 } CellCAPI;
 
 static PyObject *get_fallback_exc_impl(EvalC *self) {
@@ -1193,6 +1194,7 @@ static CellCAPI _cell_capi = {
     .cell_eval_fast    = cell_eval_fast,
     .get_fallback_exc  = get_fallback_exc_impl,
     .reset_frame_cache = reset_frame_cache_impl,
+    .evaluator_type    = &EvalCType,
 };
 
 static PyObject *EvalC_evaluate_concrete(EvalC *self, PyObject *args) {
